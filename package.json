@@ -1,7 +1,7 @@
 {
   "name": "@yylego/grpc-to-http",
-  "version": "0.0.5",
-  "description": "convert a TypeScript gRPC client into an HTTP client using Axios",
+  "version": "0.0.6",
+  "description": "Turn the gRPC clients that protobuf-ts generates into axios HTTP requests, so web pages invoke Kratos HTTP APIs as typed functions",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
@@ -28,15 +28,14 @@
     "url": "https://github.com/yylego/grpc-to-http/issues"
   },
   "keywords": [
-    "protobuf-ts/plugin",
-    "Protocol Buffers",
+    "protobuf-ts",
     "protobuf",
-    "TypeScript",
-    "protoc",
-    "gRPC-web",
-    "gRPC",
-    "grpc-to-http",
-    "axios"
+    "grpc",
+    "grpc-web",
+    "kratos",
+    "axios",
+    "typescript",
+    "grpc-to-http"
   ],
   "author": "yylego",
   "contributors": [
@@ -49,17 +48,20 @@
   "dependencies": {
     "@protobuf-ts/runtime": "^2.11.1",
     "@protobuf-ts/runtime-rpc": "^2.11.1",
-    "axios": "^1.21.1",
-    "url-join": "^6.0.0"
+    "url-join": "^6.0.1"
+  },
+  "peerDependencies": {
+    "axios": "^1.23.0"
   },
   "engines": {
     "node": ">=22"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
-    "prettier": "3.10.1",
-    "typescript": "^7.0.2",
-    "ws": "^8.23.0"
+    "axios": "^1.23.0",
+    "prettier": "3.10.3",
+    "typescript": "^7.1.2",
+    "ws": "^8.23.4"
   }
 }

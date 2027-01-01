@@ -1,6 +1,6 @@
 # grpc-to-http
 
-Convert a TypeScript gRPC client into an HTTP client using Axios.
+Turn the gRPC clients that protobuf-ts generates into axios HTTP requests, so web pages invoke Kratos HTTP APIs as typed functions.
 
 ---
 
@@ -62,10 +62,10 @@ import _ "github.com/go-kratos/kratos/contrib/encoding/json/v3"
 ## Setup
 
 ```bash
-npm install @yylego/grpc-to-http @protobuf-ts/grpcweb-transport
+npm install @yylego/grpc-to-http @protobuf-ts/grpcweb-transport axios
 ```
 
-The generated clients take the official `GrpcWebFetchTransport` from `@protobuf-ts/grpcweb-transport`, which holds the options that each request shares; this package does not ship a transport of its own.
+The generated clients take the official `GrpcWebFetchTransport` from `@protobuf-ts/grpcweb-transport`, which holds the options that each request shares; this package does not ship a transport of its own. `axios` is a peer dependency, so the page and this package share one copy, and the interceptors and defaults that the page sets on `axios` apply to each unary request.
 
 ## Usage
 
@@ -87,16 +87,16 @@ Execute a gRPC request via HTTP. Arguments:
 | `callType` | `string` | The gRPC request type (e.g., "unary") |
 | `transport` | `RpcTransport` | The protobuf-ts transport mechanism |
 | `method` | `MethodInfo<I, O>` | The method info from protobuf-ts |
-| `options` | `RpcOptions` | Options including `baseUrl`, `meta` (headers), `abort` (an `AbortSignal` that stops the request), `timeout` (milliseconds, else a `Date` deadline), `jsonOptions` (protobuf-ts JSON options) and `onUploadProgress` (the axios upload progress callback) |
+| `options` | `RpcOptions` | Options including `baseUrl`, `meta` (headers), `abort` (an `AbortSignal` that stops the request), `timeout` (milliseconds, else a `Date` deadline; with none set, a request waits with no time limit), `jsonOptions` (protobuf-ts JSON options), `onUploadProgress` (the axios upload progress callback) and `keepalive` (lets the request complete when the page closes, such as a sign-out; browsers limit its content to 64 KiB) |
 | `input` | `I` | The request input object |
 
 Returns `GrpcToHttpPromise<I, O>` — a Promise that resolves to an Axios response.
 
 **`executeGrpcToHttpStream<I, O>(method, options, input)`**
 
-Execute a server-streaming request (`rpc X(Req) returns (stream Resp)`) via HTTP, reading the Server-Sent Events that Kratos v3 sends. The arguments match `executeGrpcToHttp` without `callType` and `transport`; `options.abort` (an `AbortSignal`) stops the reading, such as when the page closes, while `options.timeout` has no effect on a stream.
+Execute a server-streaming request (`rpc X(Req) returns (stream Resp)`) via HTTP, reading the Server-Sent Events that Kratos v3 sends. LF, CRLF and CR line endings are accepted. The arguments match `executeGrpcToHttp` without `callType` and `transport`; `options.abort` (an `AbortSignal`) stops the reading, such as when the page closes, while `options.timeout` has no effect on a stream.
 
-Returns `GrpcToHttpStream<I, O>` — an async iterable of `O`, to read with `for await`; it ends when Kratos closes the connection, and a `break` closes the connection at once. A Kratos fault throws an `AxiosError` whose `response.data` is the Kratos error object, the same shape as a unary method, so one catch block handles both. An abort, a network fault throws the `fetch` exception as-is (an `AbortError`, a `TypeError`):
+Returns `GrpcToHttpStream<I, O>` — an async iterable of `O`, to read with `for await`; it ends when Kratos closes the connection, and a `break` closes the connection at once. A Kratos fault throws an `AxiosError` whose `response.data` is the Kratos error object, the same shape as a unary method, so one catch block handles both. A response that is not an event stream, such as an HTML login page, throws a `GrpcToHttpException`, while a stream with no messages just ends. An abort, a network fault throws the `fetch` exception as-is (an `AbortError`, a `TypeError`):
 
 ```typescript
 const stop = new AbortController(); // stop.abort() ends the reading, such as when the page closes
@@ -107,18 +107,18 @@ for await (const resp of executeGrpcToHttpStream(method, { ...options, abort: st
 
 **`executeGrpcToHttpWebSocket<I, O>(method, options)`**
 
-Execute a client-streaming (`rpc X(stream Req) returns (Resp)`) or duplex (`rpc X(stream Req) returns (stream Resp)`) request through the WebSocket that Kratos v3 serves it on. The URL is the `google.api.http` path joined onto `options.baseUrl`, with http turned into ws and https into wss. Kratos binds the path params of that URL into each message, but the generated method takes no input up front to fill them, so give a WebSocket method a route with no path params and put the values in the messages. Each message goes both ways as one proto3 JSON text frame, as Kratos reads and writes them; with `body: "<field>"` naming one singular message field, each frame sent is just that field, as Kratos reads it, and with any other body (`*`, a scalar, repeated or map field) the frame is the whole message. A body field of type `google.api.HttpBody` (raw bytes frames) is not handled.
+Execute client-streaming (`rpc X(stream Req) returns (Resp)`) and duplex (`rpc X(stream Req) returns (stream Resp)`) requests through the WebSocket exposed in Kratos v3. The URL is the `google.api.http` path joined onto `options.baseUrl`, with http turned into ws and https into wss. Kratos binds the path params of that URL into each message, but the generated method takes no input up front to provide those values, so use a route with no path params and put the values in the messages. Each message goes both ways as one proto3 JSON text frame; when `body: "<field>"` names one non-repeated message field, each sent frame contains that field, as Kratos reads it. The remaining body configurations (`*`, scalar, repeated and map fields) send the whole message. A body field of type `google.api.HttpBody` (raw bytes frames) is not handled.
 
 Returns `GrpcToHttpWebSocket<I, O>`:
 
-| Member | Description |
+| API | Description |
 |--------|-------------|
 | `send(message)` | Sends one `I`; the ones sent before the connection opens go out once it opens |
 | `closeSend()` | Tells Kratos that no more input comes, as a gRPC CloseSend does; reading goes on |
 | `close()` | Closes the connection; the `for await` loop ends |
 | `for await` | Reads each `O`; ends when Kratos ends the stream (close code 1000), and a `break` closes the connection at once |
 
-Browsers cannot set headers on a WebSocket, so `options.meta` does not go out (with `grpcToHttpConfig.debug` on, the log line names the headers left out); cookies of the same site do, else carry a token in the first message. `options.abort` closes the connection; `options.timeout` has no effect. A Kratos fault throws an `AxiosError` whose `response.data` holds the `code`, `reason` and `message` that Kratos writes in its error frame (the frame is text, so `metadata` does not come along). Any other close, such as 1001 when the server shuts down or 1006 when the network drops, throws an `Error` naming the close code, so the caller can connect again:
+Browsers cannot set headers on a WebSocket, so `options.meta` does not go out (with `grpcToHttpConfig.debug` on, the log line names the headers left out); cookies of the same site do. A token can instead go in the first message. `options.abort` closes the connection; `options.timeout` has no effect. A Kratos fault throws an `AxiosError` whose `response.data` holds the `code`, `reason` and `message` in its error frame (the frame is text, so `metadata` does not come along). Close codes besides 1000, such as 1001 on service shutdown and 1006 on connection loss, throw an `Error` with the close code so the invoking code can reconnect:
 
 ```typescript
 const call = executeGrpcToHttpWebSocket(method, options);
@@ -127,6 +127,8 @@ for await (const state of call) {
     render(state);
 }
 ```
+
+Kratos takes the WebSocket handshake when the page Origin matches the Host of the request, and refuses it otherwise. So a forwarding hop must keep the Host of the page: on a Vite route set `changeOrigin: false` and `ws: true`; on nginx pass `proxy_set_header Host $host` with the `Upgrade` and `Connection` headers.
 
 **`grpcToHttpConfig`**
 
@@ -138,9 +140,10 @@ Configuration object. Supported options:
 
 **`GrpcToHttpException`**
 
-Custom exception class thrown when conversion encounters issues (e.g., missing HTTP method annotation, missing path parameters). Use `instanceof` to distinguish from network exceptions:
+Custom exception class thrown when conversion encounters issues (e.g., missing HTTP method annotation, missing path parameters, a response that is not the agreed JSON). A failed request throws an `AxiosError`; with a `response` on it, the backend did respond:
 
 ```typescript
+import { isAxiosError } from 'axios';
 import { GrpcToHttpException } from '@yylego/grpc-to-http';
 
 try {
@@ -148,11 +151,18 @@ try {
 } catch (e) {
     if (e instanceof GrpcToHttpException) {
         console.log('Conversion exception:', e.message);
+    } else if (isAxiosError(e) && e.response) {
+        const { code, reason, message } = e.response.data; // the Kratos error object, e.g. 401, 'UNAUTHORIZED', 'please sign in'
+        console.log('Backend error:', code, reason, message);
+    } else if (isAxiosError(e) && e.code === 'ETIMEDOUT') {
+        console.log('No response within options.timeout');
     } else {
-        console.log('Network exception:', e);
+        console.log('No response (connection, abort):', e);
     }
 }
 ```
+
+Read the backend error from `e.response.data`. `e.code` and `e.message` have the same names yet belong to axios: a 401 sets them to `'ERR_BAD_REQUEST'` and `'Request failed with status code 401'`. When something between the page and Kratos responds, such as nginx with a 502 page, `e.response.data` is not a Kratos error object, and `e.response.status` gives the HTTP status.
 
 **Debug Output**
 
@@ -175,16 +185,35 @@ import { GreeterClient } from './rpc/greeter.client';
 // Enable debug mode (optional)
 grpcToHttpConfig.debug = true;
 
-// The options that each request shares: the base URL and the headers in meta
+// The options that each request shares: the base URL, the headers in meta and the time limit
 const transport = new GrpcWebFetchTransport({
     baseUrl: 'http://localhost:8000',
     meta: { Authorization: 'token-value-here' },
+    timeout: 10_000, // milliseconds; with none set, a stuck backend leaves the page waiting with no error
 });
 const client = new GreeterClient(transport);
 
 // The generated client sends HTTP requests instead of gRPC
 const response = await client.sayHello({ name: 'World' });
+
+// A slow request, such as a big upload, sets a more generous limit of its own
+const slowResponse = await client.sayHello({ name: 'World' }, { timeout: 120_000 });
 ```
+
+**Headers that change, such as the token of a sign-in**
+
+Write `meta` as a `get` accessor. The transport reads it on each request, so one transport keeps sending the token of that moment, with no need to pass `meta` on each request:
+
+```typescript
+const transport = new GrpcWebFetchTransport({
+    baseUrl: 'http://localhost:8000',
+    get meta() {
+        return { Authorization: token.value };
+    },
+});
+```
+
+The protobuf-ts `interceptors` option is not supported, since an interceptor works on a gRPC `UnaryCall` and the requests here give an axios response. Setting it throws a `GrpcToHttpException`.
 
 ## Lint
 
@@ -247,11 +276,11 @@ New code contributions, follow this process:
 2. **Clone**: Clone the forked project (`git clone https://github.com/yourname/repo-name.git`).
 3. **Navigate**: Navigate to the cloned project (`cd repo-name`)
 4. **Branch**: Create a feature branch (`git checkout -b feature/xxx`).
-5. **Code**: Implement the changes with comprehensive tests
-6. **Testing**: (Golang project) Ensure tests pass (`go test ./...`) and follow Go code style conventions
+5. **Code**: Implement the changes, with tests on the main use cases
+6. **Testing**: (npm package) Ensure `npm test` passes, plus `npm run typecheck` and `npm run lint` when `package.json` defines them
 7. **Documentation**: Update documentation to support client-facing changes
 8. **Stage**: Stage changes (`git add .`)
-9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`) ensuring backward compatible code
+9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`)
 10. **Push**: Push to the branch (`git push origin feature/xxx`).
 11. **PR**: Open a merge request on GitHub (on the GitHub webpage) with detailed description.
 

@@ -4,11 +4,12 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { after, before, test } from 'node:test'
 import { MessageType } from '@protobuf-ts/runtime'
-import { ServiceType } from '@protobuf-ts/runtime-rpc'
+import { mergeRpcOptions, ServiceType } from '@protobuf-ts/runtime-rpc'
 import type { MethodInfo } from '@protobuf-ts/runtime-rpc'
 import { AxiosError } from 'axios'
 import { WebSocketServer } from 'ws'
 import { executeGrpcToHttp, executeGrpcToHttpStream, executeGrpcToHttpWebSocket, GrpcToHttpException } from '../src/grpc-to-http.ts'
+import type { GrpcToHttpOptions } from '../src/grpc-to-http.ts'
 
 interface ArticleParam {
   articleId: string
@@ -87,6 +88,10 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     const path = new URL(req.url ?? '', 'http://127.0.0.1').pathname
     if (path === '/v1/articles/bad-json') {
       res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>login</html>')
+    } else if (path === '/v1/articles/denied') {
+      res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"code":401,"reason":"UNAUTHORIZED","message":"please sign in"}')
+    } else if (path === '/v1/articles/slow') {
+      setTimeout(() => res.end('{}'), 300)
     } else if (path === '/v1/articles/fail/watch') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       res.end('event: message\ndata: {"articleId":"fail","title":"one"}\n\nevent: error\ndata: {"code":404,"reason":"ARTICLE_NOT_FOUND","message":"gone"}\n\n')
@@ -94,6 +99,16 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       res.write('event: message\ndata: {"articleId":"7","title":"one"}\n\n')
       res.end('data: {"articleId":"7","title":"two"}\n\n')
+    } else if (path === '/v1/articles/quiet/watch') {
+      // what Kratos sends when a stream ends before its first message: no Content-Type, no content
+      res.writeHead(200).end()
+    } else if (path === '/v1/articles/cr/watch') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.end('event: message\rdata: {"articleId":"cr","title":"one"}\r\rdata: {"articleId":"cr","title":"two"}\r\r')
+    } else if (path === '/v1/articles/crlf/watch') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write('event: message\r')
+      setImmediate(() => res.end('\ndata: {"articleId":"crlf","title":"one"}\r\n\r\ndata: {"articleId":"crlf","title":"two"}\r\n\r\n'))
     } else {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"articleId":"7","title":"done","unknownField":1}')
     }
@@ -149,12 +164,97 @@ after(() => {
   server.close()
 })
 
+for (const articleId of ['cr', 'crlf']) {
+  test(`a stream accepts ${articleId.toUpperCase()} line endings`, async () => {
+    const messages: ArticleResp[] = []
+    for await (const message of executeGrpcToHttpStream(findMethod('WatchArticle'), { baseUrl } as never, { articleId, tags: [], title: '' })) {
+      messages.push(message)
+    }
+    assert.deepEqual(messages, [
+      { articleId, title: 'one' },
+      { articleId, title: 'two' },
+    ])
+  })
+}
+
 test('GET puts the path param into the path and the rest into the query', async () => {
   seen.length = 0
   const input = { articleId: '7', tags: ['a', 'b'], title: '' }
   const response = await executeGrpcToHttp('unary', undefined as never, findMethod('GetArticle'), { baseUrl, meta: { Authorization: 'token-1' } } as never, input)
   assert.deepEqual(response.data, { articleId: '7', title: 'done' })
   assert.deepEqual(seen, [{ method: 'GET', url: '/v1/articles/7?tags=a&tags=b&title=', contentType: undefined, token: 'token-1', content: '' }])
+})
+
+test('meta written as a get accessor gives each request the token of that moment', async () => {
+  seen.length = 0
+  let token = 'token-1'
+  const shared: GrpcToHttpOptions = {
+    baseUrl,
+    get meta() {
+      return { Authorization: token }
+    },
+  }
+  const input = { articleId: '7', tags: [], title: '' }
+  // mergeRpcOptions is what the protobuf-ts transports run on each request
+  await executeGrpcToHttp('unary', undefined as never, findMethod('GetArticle'), mergeRpcOptions(shared), input)
+  token = 'token-2'
+  await executeGrpcToHttp('unary', undefined as never, findMethod('GetArticle'), mergeRpcOptions(shared), input)
+  token = 'token-3'
+  await executeGrpcToHttp('unary', undefined as never, findMethod('GetArticle'), mergeRpcOptions(shared, { timeout: 5000 }), input)
+  assert.deepEqual(
+    seen.map((request) => request.token),
+    ['token-1', 'token-2', 'token-3'],
+  )
+})
+
+test('a timeout throws the AxiosError with the code ETIMEDOUT and no response', async () => {
+  const input = { articleId: 'slow', tags: [], title: '' }
+  for (const keepalive of [false, true]) {
+    await assert.rejects(executeGrpcToHttp('unary', undefined as never, findMethod('GetArticle'), { baseUrl, timeout: 50, keepalive } as GrpcToHttpOptions, input), (caught: unknown) => {
+      assert.ok(caught instanceof AxiosError)
+      assert.equal(caught.code, 'ETIMEDOUT')
+      assert.equal(caught.response, undefined)
+      return true
+    })
+  }
+})
+
+test('keepalive goes to fetch, and the response and the backend error keep the same shape', async (t) => {
+  seen.length = 0
+  const kept: boolean[] = []
+  const platformFetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', (request: Request, init?: RequestInit) => {
+    kept.push(request.keepalive)
+    return platformFetch(request, init)
+  })
+  const options: GrpcToHttpOptions = { baseUrl, meta: { Authorization: 'token-1' }, keepalive: true }
+  const response = await executeGrpcToHttp('unary', undefined as never, findMethod('UpdateArticle'), options, { articleId: '7', tags: [], title: 'new' })
+  assert.deepEqual(response.data, { articleId: '7', title: 'done' })
+  assert.deepEqual(seen, [{ method: 'PUT', url: '/v1/articles/7', contentType: 'application/json', token: 'token-1', content: '{"articleId":"7","tags":[],"title":"new"}' }])
+  await assert.rejects(executeGrpcToHttp('unary', undefined as never, findMethod('UpdateArticle'), options, { articleId: 'denied', tags: [], title: '' }), (caught: unknown) => {
+    assert.ok(caught instanceof AxiosError)
+    assert.deepEqual(caught.response?.data, { code: 401, reason: 'UNAUTHORIZED', message: 'please sign in' })
+    return true
+  })
+  assert.deepEqual(kept, [true, true])
+})
+
+test('interceptors reject with no request sent, since these cannot run here', async () => {
+  seen.length = 0
+  const options: GrpcToHttpOptions = {
+    baseUrl,
+    interceptors: [
+      {
+        interceptUnary(next, method, input, options) {
+          options.meta = { ...options.meta, Authorization: 'token-1' }
+          return next(method, input, options)
+        },
+      },
+    ],
+  }
+  await assert.rejects(executeGrpcToHttp('unary', undefined as never, findMethod('GetArticle'), options, { articleId: '7', tags: [], title: '' }), GrpcToHttpException)
+  assert.throws(() => executeGrpcToHttpWebSocket(findMethod('ChatArticle'), options), GrpcToHttpException)
+  assert.equal(seen.length, 0)
 })
 
 test('PUT with body "*" sends the whole input as JSON', async () => {
@@ -187,6 +287,14 @@ test('a stream gives each message event, with or without the event line', async 
     titles.push(resp.title)
   }
   assert.deepEqual(titles, ['one', 'two'])
+})
+
+test('a stream that ends before its first message gives no messages and no exception', async () => {
+  const titles: string[] = []
+  for await (const resp of executeGrpcToHttpStream(findMethod('WatchArticle'), { baseUrl } as never, { articleId: 'quiet', tags: [], title: '' })) {
+    titles.push(resp.title)
+  }
+  assert.deepEqual(titles, [])
 })
 
 test('a stream error event throws the AxiosError that carries the Kratos error object', async () => {

@@ -5,8 +5,8 @@ import type { AxiosRequestConfig, AxiosResponse } from 'axios'
 import urlJoin from 'url-join'
 
 /**
- * Configuration object for grpc-to-http.
- * Modify these options to control package runtime settings.
+ * Runtime settings of grpc-to-http.
+ * These options change how the package runs.
  */
 export const grpcToHttpConfig = {
   /** Enable debug logging to console. Default: false. */
@@ -14,7 +14,7 @@ export const grpcToHttpConfig = {
 }
 
 /**
- * Custom exception class for grpc-to-http conversion failures.
+ * Exception class used when grpc-to-http conversion fails.
  * Allows callers to distinguish conversion exceptions from network exceptions via instanceof.
  */
 export class GrpcToHttpException extends Error {
@@ -41,7 +41,7 @@ export type GrpcToHttpPromise<I, O> = Promise<AxiosResponse<O, AxiosRequestConfi
 export type GrpcToHttpStream<I, O> = AsyncGenerator<O, void, undefined>
 
 /**
- * The WebSocket call that a client-streaming or duplex method gives: send input-param objects, read output-resp objects with `for await`.
+ * The WebSocket connection used with client-streaming and duplex methods: send input-param objects, read output-resp objects with `for await`.
  *
  * @template I - The type of the input-param object.
  * @template O - The type of the output-resp object.
@@ -63,6 +63,11 @@ export interface GrpcToHttpOptions extends RpcOptions {
   baseUrl?: string
   /** Reports the upload progress of one unary request (protobuf-ts names a one-response method unary), such as one that sends a big image. */
   onUploadProgress?: AxiosRequestConfig['onUploadProgress']
+  /**
+   * Lets one unary request complete when the page closes and reloads, such as a sign-out. Default: false, the page cuts the request off.
+   * It is the `keepalive` of the browser `fetch`, which limits the content of such requests to 64 KiB. Streams do not use it.
+   */
+  keepalive?: boolean
 }
 
 /** The HTTP verbs that a `google.api.http` rule can use. */
@@ -90,15 +95,15 @@ type HttpRequestConfig = AxiosRequestConfig & {
 }
 
 /**
- * Performs a gRPC call over HTTP using the specified transport mechanism, method information, and provided options.
+ * Sends a gRPC request via HTTP using the method information and provided options.
  * Returns a promise that resolves to the Axios response containing the output-resp object.
  *
  * @template I - The type of the input-param object.
  * @template O - The type of the output-resp object.
  * @param _callType - The kind of gRPC method; kept so that generated clients pass the same arguments, unused.
  * @param _transport - The protobuf-ts transport; kept so that generated clients pass the same arguments, unused.
- * @param method - The method information for the gRPC call.
- * @param options - The options for the gRPC call, including the base URL and metadata.
+ * @param method - The gRPC method information.
+ * @param options - Request options, including the base URL and metadata.
  * @param input - The input-param object containing the request data.
  * @returns A promise that resolves to the Axios response containing the output-resp object.
  * @throws The promise rejects with a GrpcToHttpException when the HTTP rule, a path param, the JSON form is wrong,
@@ -107,9 +112,14 @@ type HttpRequestConfig = AxiosRequestConfig & {
 export async function executeGrpcToHttp<I extends object, O extends object>(_callType: string, _transport: RpcTransport, method: MethodInfo<I, O>, options: RpcOptions, input: I): GrpcToHttpPromise<I, O> {
   // async, so a conversion exception rejects the promise as a network exception does, and .catch() sees both
   const axiosConfig = buildAxiosConfig(method, options, input)
-  const { onUploadProgress } = options as GrpcToHttpOptions
+  const { onUploadProgress, keepalive } = options as GrpcToHttpOptions
   if (onUploadProgress) {
     axiosConfig.onUploadProgress = onUploadProgress
+  }
+  if (keepalive) {
+    // XMLHttpRequest, which axios uses in browsers, has no keepalive; fetch does
+    axiosConfig.adapter = 'fetch'
+    axiosConfig.fetchOptions = { keepalive: true }
   }
   const response = await axios.request<JsonValue, AxiosResponse<JsonValue, AxiosRequestConfig>>(axiosConfig)
   return { ...response, data: readMessage(method, options, response.data) }
@@ -124,6 +134,7 @@ export async function executeGrpcToHttp<I extends object, O extends object>(_cal
  * A Kratos fault (an HTTP status, `event: error`) throws an AxiosError whose `response.data` is the Kratos error object
  * (code, reason, message, metadata), the same shape as a unary method throws, so one catch block handles both.
  * An abort, a network fault throws the fetch exception as-is (an AbortError DOMException, a TypeError).
+ * A response that is not an event stream, such as an HTML login page, throws a GrpcToHttpException; a stream with no messages just ends.
  *
  * @template I - The type of the input-param object.
  * @template O - The type of the output-resp object.
@@ -154,20 +165,27 @@ export async function* executeGrpcToHttpStream<I extends object, O extends objec
   const response = await fetch(fullURL, init)
   if (!response.ok) {
     // the stream did not start, so the body holds a plain Kratos error object
-    throw newKratosFault(axiosConfig, response.status, await readResponseJson(response), Object.fromEntries(response.headers))
+    throw newKratosFault(axiosConfig, response.status, parseJsonText(await response.text()), Object.fromEntries(response.headers))
   }
   if (!response.body) {
     throw new GrpcToHttpException(`${method.name}: the stream response has no content`)
   }
+  // content such as a login page holds no events, so reading it would look the same as a stream with no messages;
+  // Kratos sets no Content-Type when a stream ends before its first message, so a missing one is fine
+  const contentType = response.headers.get('Content-Type')
+  if (contentType && !/^text\/event-stream\s*(;|$)/i.test(contentType)) {
+    await response.body.cancel()
+    throw new GrpcToHttpException(`${method.name}: the response is ${contentType} with status ${response.status}, not text/event-stream`)
+  }
 
   for await (const sseEvent of readServerSentEvents(response.body)) {
     if (sseEvent.event === 'error') {
-      const data = JSON.parse(sseEvent.data) as { code?: number }
-      throw newKratosFault(axiosConfig, data.code ?? 500, data, {})
+      const data = parseJsonText(sseEvent.data) as { code?: number } | null
+      throw newKratosFault(axiosConfig, data?.code ?? 500, data, {})
     }
     if (sseEvent.event === 'message') {
       // Kratos sends just the events `message` and `error`; the rest are not output-resp objects
-      yield readMessage(method, options, JSON.parse(sseEvent.data))
+      yield readMessage(method, options, parseJsonText(sseEvent.data))
     }
   }
 }
@@ -177,18 +195,18 @@ const websocketControlEnd = '\x1eend'
 const websocketControlError = '\x1eerror:'
 
 /**
- * Performs a client-streaming or duplex gRPC method through the WebSocket that Kratos v3 serves it on.
+ * Executes client-streaming and duplex gRPC methods through the WebSocket exposed in Kratos v3.
  * The URL is the path of the `google.api.http` rule joined onto `options.baseUrl`, with http turned into ws and https into wss.
- * Kratos binds path params of that URL into each message, but the generated method takes no input up front to fill them,
+ * Kratos binds path params of that URL into each message, but the generated method takes no input up front to provide those values,
  * so the route of a WebSocket method has no path params and the values go in the messages.
  * Each message goes both ways as one proto3 JSON text frame; with `body: "<field>"` naming one singular message field,
- * each frame sent is just that field, as Kratos reads it, and with any other body the frame is the whole input.
+ * each frame sent is just that field, as Kratos reads it; the remaining body configurations send the whole input.
  * A body field of type google.api.HttpBody (raw bytes frames) is not handled.
  *
  * Browsers cannot set headers on a WebSocket, so `options.meta` does not go out; cookies of the same site do.
  * Pass `options.abort` (an AbortSignal) to close the connection, such as when the page closes; `options.timeout` has no effect.
  *
- * The `for await` loop ends when Kratos closes the connection as normal, or when `close()` is called.
+ * The `for await` loop ends on a clean Kratos disconnect and on `close()`.
  * A Kratos fault (the `\x1eerror:` frame) throws an AxiosError whose `response.data` holds the code, reason and message
  * that Kratos wrote in the frame, the same shape as a unary method throws. A connection that closes in a fault throws an Error naming the close code.
  *
@@ -196,10 +214,11 @@ const websocketControlError = '\x1eerror:'
  * @template O - The type of the output-resp object.
  * @param method - The method information of the gRPC method.
  * @param options - The options of the request, including the base URL and `abort`.
- * @returns The call: `send` and `closeSend` to write, `for await` to read, `close` to stop.
- * @throws GrpcToHttpException when the HTTP rule is wrong or its path has path params.
+ * @returns The connection: `send` and `closeSend` to write, `for await` to read, `close` to stop.
+ * @throws GrpcToHttpException on an invalid HTTP rule, including paths with path params.
  */
 export function executeGrpcToHttpWebSocket<I extends object, O extends object>(method: MethodInfo<I, O>, options: RpcOptions): GrpcToHttpWebSocket<I, O> {
+  rejectInterceptors(method, options)
   const rule = (method.options['google.api.http'] ?? {}) as HttpRule
   const httpMethod = httpVerbs.find((verb) => rule[verb] !== undefined)
   if (!httpMethod) {
@@ -259,10 +278,10 @@ export function executeGrpcToHttpWebSocket<I extends object, O extends object>(m
       finish(newKratosFault(config, data.code, data, {}))
     } else {
       try {
-        received.push(readMessage(method, options, JSON.parse(text)))
+        received.push(readMessage(method, options, parseJsonText(text)))
         wake?.()
       } catch (cause) {
-        finish(cause instanceof GrpcToHttpException ? cause : new GrpcToHttpException(`${method.name}: the response is not ${method.O.typeName} JSON`, { cause }))
+        finish(cause)
         socket.close(1000)
       }
     }
@@ -300,7 +319,7 @@ export function executeGrpcToHttpWebSocket<I extends object, O extends object>(m
 
   return {
     send(message: I) {
-      // also after the connection ended (Kratos closed it, a fault), so a message never waits in a queue that cannot go out
+      // A finished connection cannot send queued messages, so reject writes once it ends.
       if (sendClosed || finished) {
         throw new GrpcToHttpException(`${method.name}: the WebSocket send side is closed`)
       }
@@ -327,8 +346,8 @@ export function executeGrpcToHttpWebSocket<I extends object, O extends object>(m
  * Reads the error text that Kratos writes in the `\x1eerror:` frame, the text of its Error():
  * `error: code = 404 reason = NOT_FOUND message = gone metadata = map[] cause = <nil>`.
  * Kratos writes text here (its SSE errors are JSON), so the text is the one source of the code, reason and message.
- * The message stops at the first ` metadata = map[`, since the cause is often another Kratos error that has one too.
- * A text in another form (a Go error that is not a Kratos error) counts as code 500 with no reason, as Kratos FromError reads it.
+ * The message stops at the first ` metadata = map[`, since a nested Kratos error in the cause can contain the same substring.
+ * Text outside this form (a Go error that is not a Kratos error) counts as code 500 with no reason, as Kratos FromError reads it.
  */
 function readKratosErrorText(text: string): { code: number; reason: string; message: string } {
   const matched = /^error: code = (\d+) reason = (\S*) message = (.*?) metadata = map\[.*\] cause = .*$/s.exec(text)
@@ -339,10 +358,21 @@ function readKratosErrorText(text: string): { code: number; reason: string; mess
 }
 
 /**
+ * Throws when protobuf-ts interceptors are set. An interceptor takes and gives a protobuf-ts UnaryCall, while the methods here give an axios response,
+ * so it cannot run; without this check a header that an interceptor adds goes missing with no notice.
+ */
+function rejectInterceptors<I extends object, O extends object>(method: MethodInfo<I, O>, options: RpcOptions): void {
+  if (options.interceptors?.length) {
+    throw new GrpcToHttpException(`${method.name}: options.interceptors is not supported, to add headers write meta as a get accessor in the transport options`)
+  }
+}
+
+/**
  * Builds the axios config of one request from the `google.api.http` rule of the method: the HTTP method, the URL with path params,
  * the query params, the body, and `options.meta` as headers.
  */
 function buildAxiosConfig<I extends object, O extends object>(method: MethodInfo<I, O>, options: RpcOptions, input: I): HttpRequestConfig {
+  rejectInterceptors(method, options)
   const baseUrl = (options as GrpcToHttpOptions).baseUrl ?? ''
   // the protobuf-ts runtime keeps proto options as plain JSON, so this is the one place that names its shape
   const rule = (method.options['google.api.http'] ?? {}) as HttpRule
@@ -410,6 +440,8 @@ function buildAxiosConfig<I extends object, O extends object>(method: MethodInfo
   if (timeout !== undefined) {
     // milliseconds, else a Date deadline, as protobuf-ts defines it; a past deadline sets 1ms
     axiosConfig.timeout = timeout instanceof Date ? Math.max(timeout.getTime() - Date.now(), 1) : timeout
+    // a timeout gets the code ETIMEDOUT of its own; axios defaults to ECONNABORTED, which a request that the browser cuts off has too
+    axiosConfig.transitional = { clarifyTimeoutError: true }
   }
   return axiosConfig
 }
@@ -449,6 +481,7 @@ async function* readServerSentEvents(content: ReadableStream<Uint8Array>): Async
   const stream = content.getReader()
   const utf8 = new TextDecoder()
   let pending = '' // text received but not yet split into lines
+  let skipLF = false // a CR ends the line; an LF that follows belongs to the same break
   let event = ''
   let dataLines: string[] = []
   try {
@@ -458,9 +491,15 @@ async function* readServerSentEvents(content: ReadableStream<Uint8Array>): Async
         return
       }
       pending += utf8.decode(value, { stream: true }) // stream mode keeps a UTF-8 code point split across two chunks whole
-      let newline = pending.indexOf('\n')
-      while (newline >= 0) {
-        const line = pending.slice(0, newline).replace(/\r$/, '')
+      for (;;) {
+        if (skipLF && pending.length > 0) {
+          if (pending.startsWith('\n')) pending = pending.slice(1)
+          skipLF = false
+        }
+        const newline = pending.search(/[\r\n]/)
+        if (newline < 0) break
+        const line = pending.slice(0, newline)
+        skipLF = pending[newline] === '\r'
         pending = pending.slice(newline + 1)
         if (line === '') {
           if (dataLines.length > 0) {
@@ -474,7 +513,6 @@ async function* readServerSentEvents(content: ReadableStream<Uint8Array>): Async
         } else if (line.startsWith('data:')) {
           dataLines.push(line.slice('data:'.length).replace(/^ /, ''))
         }
-        newline = pending.indexOf('\n')
       }
     }
   } finally {
@@ -500,10 +538,9 @@ function newKratosFault(config: HttpRequestConfig, status: number, data: unknown
 }
 
 /**
- * Reads the content of a response as JSON, and gives the text when it is not JSON.
+ * Parses a text as JSON, and gives the text as-is when it is not JSON, as axios does with a unary response.
  */
-async function readResponseJson(response: Response): Promise<unknown> {
-  const text = await response.text()
+function parseJsonText(text: string): unknown {
   try {
     return JSON.parse(text)
   } catch {
@@ -519,7 +556,7 @@ async function readResponseJson(response: Response): Promise<unknown> {
  * @param uriPath - The URI path containing path params in the format `{param}`.
  * @param message - The JSON form of the input-param object, holding the values of the path params.
  * @returns The URI path with each path param replaced with its value, and the JSON names of the fields that went into the path.
- * @throws GrpcToHttpException when a path param is missing in the message.
+ * @throws GrpcToHttpException when a path param is missing in the message, and when its value is a dot segment ("." and "..").
  */
 function rewritePathParam<I extends object, O extends object>(method: MethodInfo<I, O>, uriPath: string, message: JsonObject): { uriPath: string; pathNames: string[] } {
   const pathNames: string[] = []
@@ -537,6 +574,10 @@ function rewritePathParam<I extends object, O extends object>(method: MethodInfo
   // a path param in a different form ({a.b}, {name=x/*}) would go out as-is and reach the wrong URL
   if (uriPath.includes('{')) {
     throw new GrpcToHttpException(`${method.name}: path param form not supported in ${uriPath}`)
+  }
+  // a URL drops the segments "." and "..", percent-encoded ones too, so such a value would reach a different route
+  if (uriPath.split('/').some((segment) => segment === '.' || segment === '..')) {
+    throw new GrpcToHttpException(`${method.name}: a path param makes a dot segment in ${uriPath}, which leads to a different route`)
   }
   return { uriPath, pathNames }
 }
